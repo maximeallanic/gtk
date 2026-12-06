@@ -152,6 +152,7 @@ gtk_private_sources = files([
   'gtktextencoding.c',
   'gtktexthistory.c',
   'gtktextviewchild.c',
+  'gtkusercss.c',
   'timsort/gtktimsort.c',
   'gtktrashmonitor.c',
 ])

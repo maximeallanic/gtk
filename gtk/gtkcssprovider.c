@@ -152,6 +152,9 @@ struct _GtkCssProviderPrivate
   GResource *resource;
   char *path;
   GBytes *bytes; /* *no* reference */
+
+  /* Every file read by the last load: the loaded file, then its @imports */
+  GPtrArray *loaded_files;
 };
 
 enum {
@@ -657,6 +660,7 @@ gtk_css_provider_init (GtkCssProvider *css_provider)
   priv->needs_rerender = FALSE;
 
   priv->rulesets = g_array_new (FALSE, FALSE, sizeof (GtkCssRuleset));
+  priv->loaded_files = g_ptr_array_new_with_free_func (g_object_unref);
 
   priv->symbolic_colors = g_hash_table_new_full (g_str_hash, g_str_equal,
                                                  (GDestroyNotify) g_free,
@@ -833,6 +837,7 @@ gtk_css_provider_finalize (GObject *object)
     }
 
   g_free (priv->path);
+  g_ptr_array_unref (priv->loaded_files);
 
   G_OBJECT_CLASS (gtk_css_provider_parent_class)->finalize (object);
 }
@@ -1004,6 +1009,7 @@ gtk_css_provider_reset (GtkCssProvider *css_provider)
     }
 
   g_clear_pointer (&priv->path, g_free);
+  g_ptr_array_set_size (priv->loaded_files, 0);
 
   g_hash_table_remove_all (priv->symbolic_colors);
   g_hash_table_remove_all (priv->keyframes);
@@ -1012,6 +1018,15 @@ gtk_css_provider_reset (GtkCssProvider *css_provider)
     gtk_css_ruleset_clear (&g_array_index (priv->rulesets, GtkCssRuleset, i));
   g_array_set_size (priv->rulesets, 0);
   g_clear_pointer (&priv->tree, _gtk_css_selector_tree_free);
+}
+
+static void
+gtk_css_provider_add_loaded_file (GtkCssProvider *self,
+                                  GFile          *file)
+{
+  GtkCssProviderPrivate *priv = gtk_css_provider_get_instance_private (self);
+
+  g_ptr_array_add (priv->loaded_files, g_object_ref (file));
 }
 
 static gboolean
@@ -1091,6 +1106,9 @@ parse_import (GtkCssScanner *scanner)
                                 "Failed to import: %s",
                                 load_error->message);
           g_error_free (load_error);
+
+          /* Still a dependency: creating the file changes the style */
+          gtk_css_provider_add_loaded_file (scanner->provider, file);
         }
       else
         {
@@ -1617,6 +1635,9 @@ gtk_css_provider_load_internal (GtkCssProvider *self,
 
   priv->bytes = bytes;
 
+  if (file != NULL)
+    gtk_css_provider_add_loaded_file (self, file);
+
   scanner = gtk_css_scanner_new (self,
                                   parent,
                                   file,
@@ -1635,6 +1656,25 @@ gtk_css_provider_load_internal (GtkCssProvider *self,
       uri = file ? g_file_peek_path (file) : NULL;
       gdk_profiler_end_mark (before, "CSS theme load", uri);
     }
+}
+
+/*< private >
+ * gtk_css_provider_get_loaded_files:
+ * @provider: a `GtkCssProvider`
+ *
+ * Returns the files read by the last load of @provider: the loaded
+ * file first, then every file it imported, recursively. Files that
+ * were imported but could not be read are included, since creating
+ * them changes the style.
+ *
+ * Returns: (transfer none) (element-type GFile): the files
+ */
+GPtrArray *
+gtk_css_provider_get_loaded_files (GtkCssProvider *provider)
+{
+  GtkCssProviderPrivate *priv = gtk_css_provider_get_instance_private (provider);
+
+  return priv->loaded_files;
 }
 
 /**

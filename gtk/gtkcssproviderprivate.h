@@ -27,5 +27,7 @@ const char *_gtk_css_provider_get_theme_dir (GtkCssProvider *provider);
 
 void   gtk_css_provider_set_keep_css_sections (void);
 
+GPtrArray *gtk_css_provider_get_loaded_files (GtkCssProvider *provider);
+
 G_END_DECLS
 

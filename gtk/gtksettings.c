@@ -26,6 +26,7 @@
 #include "deprecated/gtkstylecontextprivate.h"
 #include "gtkstyleproviderprivate.h"
 #include "gtktypebuiltins.h"
+#include "gtkusercssprivate.h"
 #include "gtkversion.h"
 #include "gtkwidgetprivate.h"
 #include "gtkcsscolorvalueprivate.h"
@@ -1183,8 +1184,6 @@ settings_init_style (GtkSettings *settings)
   /* Add provider for user file */
   if (G_UNLIKELY (!css_provider))
     {
-      char *css_path;
-
       css_provider = gtk_css_provider_new ();
 
       g_object_bind_property (settings, "gtk-interface-color-scheme",
@@ -1197,16 +1196,7 @@ settings_init_style (GtkSettings *settings)
                               css_provider, "prefers-reduced-motion",
                               G_BINDING_SYNC_CREATE);
 
-      css_path = g_build_filename (g_get_user_config_dir (),
-                                   "gtk-4.0",
-                                   "gtk.css",
-                                   NULL);
-
-      if (g_file_test (css_path,
-                       G_FILE_TEST_IS_REGULAR))
-        gtk_css_provider_load_from_path (css_provider, css_path);
-
-      g_free (css_path);
+      gtk_user_css_load_and_watch (css_provider);
     }
 
   _gtk_style_cascade_add_provider (cascade,
