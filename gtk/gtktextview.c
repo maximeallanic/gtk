@@ -1194,7 +1194,7 @@ gtk_text_view_class_init (GtkTextViewClass *klass)
    */
   props[PROP_INPUT_HINTS] = g_param_spec_flags ("input-hints", NULL, NULL,
                                                 GTK_TYPE_INPUT_HINTS,
-                                                GTK_INPUT_HINT_NONE,
+                                                GTK_INPUT_HINT_SPELLCHECK,
                                                 G_PARAM_READWRITE | G_PARAM_STATIC_NAME | G_PARAM_EXPLICIT_NOTIFY);
 
 
@@ -2034,6 +2034,12 @@ gtk_text_view_init (GtkTextView *text_view)
    */
   priv->im_context = gtk_im_multicontext_new ();
   gtk_im_context_set_client_widget (priv->im_context, GTK_WIDGET (text_view));
+
+  /* A text view holds text to be written, not a keyword or a command: say so,
+   * the one signal text-input and IBus carry for it. Input methods that
+   * complete or correct prose (and must not in a search entry, which reports
+   * nothing) read it. An application that sets input-hints replaces it. */
+  g_object_set (priv->im_context, "input-hints", GTK_INPUT_HINT_SPELLCHECK, NULL);
 
   g_signal_connect (priv->im_context, "commit",
                     G_CALLBACK (gtk_text_view_commit_handler), text_view);
