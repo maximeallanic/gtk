@@ -9,6 +9,9 @@
 
 #include "gsk/gskprivate.h"
 
+#include <math.h>
+#include <pango/pangocairo.h>
+
 typedef struct _GskGpuCachedGlyph GskGpuCachedGlyph;
 
 struct _GskGpuCachedGlyph
@@ -147,6 +150,89 @@ draw_glyph_print (gpointer  data,
   pango_font_description_free (desc);
 }
 
+/* Compute the ink rectangle of @glyph as draw_glyph() rasterises it.
+ *
+ * Pango returns the extents the font was asked for: with hint metrics
+ * off (what GTK requests), those are the unhinted outline extents. But
+ * the glyph is drawn with the font's hint style, and the hinter moves
+ * outline points: FreeType's light autohinter (hint style slight)
+ * rescales the glyph vertically so that the x-height lands on the pixel
+ * grid, then snaps the cap height and the ascenders to it. The hinted
+ * outline can reach one pixel row above or below the unhinted box
+ * (Roboto at 14px: cap height 9.95px unhinted, 11 rows hinted), and
+ * that row was cut off by the atlas rectangle.
+ *
+ * So when the font is hinted, also ask cairo for the extents of the
+ * hinted outline (the same scaled font with hint metrics on, which
+ * cairo keeps in its scaled font cache) and use the union of both.
+ */
+static void
+gsk_gpu_cached_glyph_get_ink_rect (PangoFont      *font,
+                                   PangoGlyph      glyph,
+                                   PangoRectangle *ink_rect)
+{
+  cairo_scaled_font_t *scaled_font, *hinted_font;
+  cairo_font_options_t *options;
+  cairo_matrix_t font_matrix, ctm;
+  cairo_text_extents_t extents;
+  int x0, y0, x1, y1;
+
+  pango_font_get_glyph_extents (font, glyph, ink_rect, NULL);
+
+  /* Inkless glyphs stay inkless; hex boxes for unknown glyphs are
+   * drawn by pango, not by the font. */
+  if (ink_rect->width == 0 || ink_rect->height == 0 ||
+      (glyph & PANGO_GLYPH_UNKNOWN_FLAG))
+    return;
+
+  scaled_font = pango_cairo_font_get_scaled_font (PANGO_CAIRO_FONT (font));
+  if (scaled_font == NULL)
+    return;
+
+  options = cairo_font_options_create ();
+  cairo_scaled_font_get_font_options (scaled_font, options);
+
+  if (cairo_font_options_get_hint_style (options) == CAIRO_HINT_STYLE_NONE ||
+      cairo_font_options_get_hint_metrics (options) == CAIRO_HINT_METRICS_ON)
+    {
+      /* Pango's extents already describe the drawn outline */
+      cairo_font_options_destroy (options);
+      return;
+    }
+
+  cairo_font_options_set_hint_metrics (options, CAIRO_HINT_METRICS_ON);
+  cairo_scaled_font_get_font_matrix (scaled_font, &font_matrix);
+  cairo_scaled_font_get_ctm (scaled_font, &ctm);
+  hinted_font = cairo_scaled_font_create (cairo_scaled_font_get_font_face (scaled_font),
+                                          &font_matrix,
+                                          &ctm,
+                                          options);
+  cairo_font_options_destroy (options);
+
+  cairo_scaled_font_glyph_extents (hinted_font,
+                                   &(cairo_glyph_t) { .index = glyph, .x = 0, .y = 0 },
+                                   1,
+                                   &extents);
+
+  if (cairo_scaled_font_status (hinted_font) == CAIRO_STATUS_SUCCESS &&
+      extents.width > 0 && extents.height > 0)
+    {
+      x0 = MIN (ink_rect->x, (int) floor (extents.x_bearing * PANGO_SCALE));
+      y0 = MIN (ink_rect->y, (int) floor (extents.y_bearing * PANGO_SCALE));
+      x1 = MAX (ink_rect->x + ink_rect->width,
+                (int) ceil ((extents.x_bearing + extents.width) * PANGO_SCALE));
+      y1 = MAX (ink_rect->y + ink_rect->height,
+                (int) ceil ((extents.y_bearing + extents.height) * PANGO_SCALE));
+
+      ink_rect->x = x0;
+      ink_rect->y = y0;
+      ink_rect->width = x1 - x0;
+      ink_rect->height = y1 - y0;
+    }
+
+  cairo_scaled_font_destroy (hinted_font);
+}
+
 GskGpuImage *
 gsk_gpu_cached_glyph_lookup (GskGpuCache            *self,
                              GskGpuFrame            *frame,
@@ -188,7 +274,7 @@ gsk_gpu_cached_glyph_lookup (GskGpuCache            *self,
 
   subpixel_x = (flags & 3) / 4.f;
   subpixel_y = ((flags >> 2) & 3) / 4.f;
-  pango_font_get_glyph_extents (scaled_font, glyph, &ink_rect, NULL);
+  gsk_gpu_cached_glyph_get_ink_rect (scaled_font, glyph, &ink_rect);
 
   if (ink_rect.width == 0 || ink_rect.height == 0)
     return NULL;
