@@ -1576,6 +1576,17 @@ gtk_at_spi_context_realize (GtkATContext *context)
   GtkAtSpiContext *self = GTK_AT_SPI_CONTEXT (context);
   GdkDisplay *display = gtk_at_context_get_display (context);
 
+  /* gtk_at_context_realize() only sets the realized flag once this function
+   * has returned, and registering the context in the cache serializes it:
+   * that realizes its parent and its accessible children, which can come
+   * back to this very context (a GtkLabel link realizing its parent label).
+   * A second pass would give the context a second path and a second set of
+   * D-Bus registrations, and the first path would stay in the cache for
+   * good, pointing at a context that is finalized later.
+   */
+  if (self->context_path != NULL)
+    return;
+
   /* Every GTK application has a single root AT-SPI object, which
    * handles all the global state, including the cache of accessible
    * objects. We use the GdkDisplay to store it, so it's guaranteed
