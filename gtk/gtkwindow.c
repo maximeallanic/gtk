@@ -4200,6 +4200,17 @@ get_shadow_width (GtkWindow *window,
   shadow_width->bottom = MAX (shadow_width->bottom, RESIZE_HANDLE_SIZE);
   shadow_width->right = MAX (shadow_width->right, RESIZE_HANDLE_SIZE);
 
+  /* An edge tiled against another window, or against the edge of the screen, carries no shadow: it would fall on
+   * the neighbour. The compositor resizes a tiled window by that edge, so it needs no handle in the margin either. */
+  if (priv->edge_constraints & GDK_TOPLEVEL_STATE_LEFT_TILED)
+    shadow_width->left = 0;
+  if (priv->edge_constraints & GDK_TOPLEVEL_STATE_RIGHT_TILED)
+    shadow_width->right = 0;
+  if (priv->edge_constraints & GDK_TOPLEVEL_STATE_TOP_TILED)
+    shadow_width->top = 0;
+  if (priv->edge_constraints & GDK_TOPLEVEL_STATE_BOTTOM_TILED)
+    shadow_width->bottom = 0;
+
   return;
 
 out:
