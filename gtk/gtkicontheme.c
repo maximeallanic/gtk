@@ -379,6 +379,16 @@ typedef struct
 
   GArray *dir_sizes;     /* IconThemeDirSize */
   GArray *dirs;          /* IconThemeDir */
+
+  /* The entries of GtkIconTheme.dir_mtimes that are this theme's own
+   * directories, one per search path element */
+  guint first_dir_mtime;
+  guint n_dir_mtimes;
+
+  /* Index file, kept for the fallback theme only: its directories are
+   * also looked up in the resource path, and are loaded again when
+   * the resource path grows */
+  GKeyFile *theme_file;
 } IconTheme;
 
 typedef struct
@@ -432,10 +442,15 @@ static GtkIconPaintable *theme_lookup_icon                (IconTheme        *the
                                                            const char       *icon_name,
                                                            int               size,
                                                            int               scale);
+static gboolean          theme_load_dirs                  (GtkIconTheme     *self,
+                                                           IconTheme        *theme,
+                                                           GKeyFile         *theme_file);
 static void              theme_subdir_load                (GtkIconTheme     *self,
                                                            IconTheme        *theme,
                                                            GKeyFile         *theme_file,
                                                            char             *subdir);
+static void              load_resource_unthemed_icons     (GtkIconTheme     *self,
+                                                           guint             first_path);
 static void              do_theme_change                  (GtkIconTheme     *self);
 static void              blow_themes                      (GtkIconTheme     *self);
 static gboolean          rescan_themes                    (GtkIconTheme     *self);
@@ -1456,6 +1471,39 @@ gtk_icon_theme_add_search_path (GtkIconTheme *self,
   g_free (paths);
 }
 
+/* Adds the icons of the resource paths from @first_path on, which
+ * were appended to the resource path while the themes were loaded.
+ * The fallback theme, the only one looked up in resources, is loaded
+ * again rather than extended, so that its directories keep the order
+ * a full load gives them.
+ */
+static void
+load_added_resource_paths (GtkIconTheme *self,
+                           guint         first_path)
+{
+  GList *l;
+
+  load_resource_unthemed_icons (self, first_path);
+
+  for (l = self->themes; l; l = l->next)
+    {
+      IconTheme *old = l->data;
+      IconTheme *theme;
+
+      if (old->theme_file == NULL)
+        continue;
+
+      theme = theme_new (old->name, old->theme_file);
+      theme->first_dir_mtime = old->first_dir_mtime;
+      theme->n_dir_mtimes = old->n_dir_mtimes;
+      theme->theme_file = g_steal_pointer (&old->theme_file);
+      theme_load_dirs (self, theme, theme->theme_file);
+
+      l->data = theme;
+      theme_destroy (old);
+    }
+}
+
 /**
  * gtk_icon_theme_set_resource_path:
  * @self: a `GtkIconTheme`
@@ -1480,16 +1528,36 @@ gtk_icon_theme_set_resource_path (GtkIconTheme       *self,
                                   const char * const *path)
 {
   char **search_path;
+  guint old_len, i;
+  gboolean appended;
 
   g_return_if_fail (GTK_IS_ICON_THEME (self));
 
   gtk_icon_theme_lock (self);
 
+  /* GtkApplication appends its resource path right after the theme
+   * started loading: reloading every theme for it is what made large
+   * themes load twice or more at startup. Paths only appended add
+   * icons, so the themes already loaded are kept.
+   */
+  old_len = g_strv_length (self->resource_path);
+  appended = self->themes_valid && path != NULL && g_strv_length ((char **)path) > old_len;
+  for (i = 0; appended && i < old_len; i++)
+    appended = strcmp (path[i], self->resource_path[i]) == 0;
+
   search_path = g_strdupv ((char **)path);
   g_strfreev (self->resource_path);
   self->resource_path = search_path;
 
-  do_theme_change (self);
+  if (appended)
+    {
+      icon_cache_clear (self);
+      load_added_resource_paths (self, old_len);
+      self->serial++;
+      queue_theme_changed (self);
+    }
+  else
+    do_theme_change (self);
 
   gtk_icon_theme_unlock (self);
 
@@ -1644,13 +1712,12 @@ insert_theme (GtkIconTheme *self,
 {
   int i;
   GList *l;
-  char **dirs;
-  char **scaled_dirs;
   char **themes;
   IconTheme *theme = NULL;
   char *path;
   GKeyFile *theme_file;
   GStatBuf stat_buf;
+  guint first_dir_mtime;
 
   for (l = self->themes; l != NULL; l = l->next)
     {
@@ -1660,6 +1727,7 @@ insert_theme (GtkIconTheme *self,
     }
 
   theme_file = NULL;
+  first_dir_mtime = self->dir_mtimes->len;
   for (i = 0; self->search_path[i]; i++)
     {
       IconThemeDirMtime dir_mtime;
@@ -1719,30 +1787,19 @@ insert_theme (GtkIconTheme *self,
         return;
     }
 
-  dirs = g_key_file_get_string_list (theme_file, "Icon Theme", "Directories", NULL, NULL);
-  if (!dirs)
+  theme = theme_new (theme_name, theme_file);
+  theme->first_dir_mtime = first_dir_mtime;
+  theme->n_dir_mtimes = self->dir_mtimes->len - first_dir_mtime;
+
+  if (!theme_load_dirs (self, theme, theme_file))
     {
       g_warning ("Theme file for %s has no directories", theme_name);
+      theme_destroy (theme);
       g_key_file_free (theme_file);
       return;
     }
 
-  scaled_dirs = g_key_file_get_string_list (theme_file, "Icon Theme", "ScaledDirectories", NULL, NULL);
-
-  theme = theme_new (theme_name, theme_file);
   self->themes = g_list_prepend (self->themes, theme);
-
-  for (i = 0; dirs[i] != NULL; i++)
-    theme_subdir_load (self, theme, theme_file, dirs[i]);
-
-  if (scaled_dirs)
-    {
-      for (i = 0; scaled_dirs[i] != NULL; i++)
-        theme_subdir_load (self, theme, theme_file, scaled_dirs[i]);
-    }
-
-  g_strfreev (dirs);
-  g_strfreev (scaled_dirs);
 
   themes = g_key_file_get_string_list (theme_file,
                                        "Icon Theme",
@@ -1757,7 +1814,10 @@ insert_theme (GtkIconTheme *self,
       g_strfreev (themes);
     }
 
-  g_key_file_free (theme_file);
+  if (strcmp (theme_name, FALLBACK_ICON_THEME) == 0)
+    theme->theme_file = theme_file;
+  else
+    g_key_file_free (theme_file);
 }
 
 static void
@@ -1855,6 +1915,29 @@ add_unthemed_icon (GtkIconTheme *self,
 }
 
 static void
+load_resource_unthemed_icons (GtkIconTheme *self,
+                              guint         first_path)
+{
+  guint j;
+
+  for (j = first_path; self->resource_path[j]; j++)
+    {
+      const char *dir = self->resource_path[j];
+      char **children;
+      int i;
+
+      children = g_resources_enumerate_children (dir, 0, NULL);
+      if (!children)
+        continue;
+
+      for (i = 0; children[i]; i++)
+        add_unthemed_icon (self, dir, children[i], TRUE);
+
+      g_strfreev (children);
+    }
+}
+
+static void
 load_themes (GtkIconTheme *self)
 {
   GDir *gdir;
@@ -1862,7 +1945,6 @@ load_themes (GtkIconTheme *self)
   char *dir;
   const char *file;
   GStatBuf stat_buf;
-  int j;
 
   gtk_string_set_init (&self->icons);
 
@@ -1907,21 +1989,7 @@ load_themes (GtkIconTheme *self)
       g_dir_close (gdir);
     }
 
-  for (j = 0; self->resource_path[j]; j++)
-    {
-      char **children;
-      int i;
-
-      dir = self->resource_path[j];
-      children = g_resources_enumerate_children (dir, 0, NULL);
-      if (!children)
-        continue;
-
-      for (i = 0; children[i]; i++)
-        add_unthemed_icon (self, dir, children[i], TRUE);
-
-      g_strfreev (children);
-    }
+  load_resource_unthemed_icons (self, 0);
 
   self->themes_valid = TRUE;
 
@@ -2684,6 +2752,7 @@ theme_destroy (IconTheme *theme)
   g_free (theme->name);
   g_free (theme->display_name);
   g_free (theme->comment);
+  g_clear_pointer (&theme->theme_file, g_key_file_free);
 
   for (i = 0; i < theme->dir_sizes->len; i++)
     theme_dir_size_destroy (&g_array_index (theme->dir_sizes, IconThemeDirSize, i));
@@ -3125,6 +3194,36 @@ theme_add_dir_with_icons (IconTheme *theme,
     }
 }
 
+static gboolean
+theme_load_dirs (GtkIconTheme *self,
+                 IconTheme    *theme,
+                 GKeyFile     *theme_file)
+{
+  char **dirs;
+  char **scaled_dirs;
+  int i;
+
+  dirs = g_key_file_get_string_list (theme_file, "Icon Theme", "Directories", NULL, NULL);
+  if (!dirs)
+    return FALSE;
+
+  scaled_dirs = g_key_file_get_string_list (theme_file, "Icon Theme", "ScaledDirectories", NULL, NULL);
+
+  for (i = 0; dirs[i] != NULL; i++)
+    theme_subdir_load (self, theme, theme_file, dirs[i]);
+
+  if (scaled_dirs)
+    {
+      for (i = 0; scaled_dirs[i] != NULL; i++)
+        theme_subdir_load (self, theme, theme_file, scaled_dirs[i]);
+    }
+
+  g_strfreev (dirs);
+  g_strfreev (scaled_dirs);
+
+  return TRUE;
+}
+
 static void
 theme_subdir_load (GtkIconTheme *self,
                    IconTheme    *theme,
@@ -3192,7 +3291,12 @@ theme_subdir_load (GtkIconTheme *self,
 
   str = g_string_sized_new (256);
 
-  for (i = 0; i < self->dir_mtimes->len; i++)
+  /* Only the theme's own directories: the other themes loaded so far
+   * have their entries in dir_mtimes too, and looking this theme's
+   * subdirectories up in them indexed their icons once more for every
+   * theme of the chain.
+   */
+  for (i = theme->first_dir_mtime; i < theme->first_dir_mtime + theme->n_dir_mtimes; i++)
     {
       IconThemeDirMtime *dir_mtime = &g_array_index (self->dir_mtimes, IconThemeDirMtime, i);
 

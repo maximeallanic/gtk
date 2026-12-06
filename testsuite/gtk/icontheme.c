@@ -694,6 +694,91 @@ require_env (const char *var)
     g_warning ("Some tests require %s to be set", var);
 }
 
+static char *
+lookup_uri (GtkIconTheme *theme,
+            const char   *icon_name,
+            int           size)
+{
+  GtkIconPaintable *icon;
+  GFile *file;
+  char *uri;
+
+  icon = gtk_icon_theme_lookup_icon (theme, icon_name, NULL, size, 1, GTK_TEXT_DIR_NONE, 0);
+  file = gtk_icon_paintable_get_file (icon);
+  uri = file ? g_file_get_uri (file) : NULL;
+  g_clear_object (&file);
+  g_object_unref (icon);
+
+  return uri;
+}
+
+static int
+compare_names (const void *a,
+               const void *b)
+{
+  return strcmp (*(const char **) a, *(const char **) b);
+}
+
+static GtkIconTheme *
+get_resource_icontheme (const char * const *resource_path)
+{
+  GtkIconTheme *theme;
+  const char *current_dir[2];
+
+  theme = gtk_icon_theme_new ();
+  gtk_icon_theme_set_theme_name (theme, "icons");
+  current_dir[0] = g_test_get_dir (G_TEST_DIST);
+  current_dir[1] = NULL;
+  gtk_icon_theme_set_search_path (theme, current_dir);
+  gtk_icon_theme_set_resource_path (theme, resource_path);
+
+  return theme;
+}
+
+/* Appending to the resource path of a loaded theme only adds icons,
+ * without reloading the themes: the result must be the one of a theme
+ * loaded with the whole resource path at once. */
+static void
+test_resource_path_append (void)
+{
+  const char *none[] = { NULL };
+  const char *libgtk[] = { "/org/gtk/libgtk/icons/", NULL };
+  const char *names[] = { "image-missing", "audio-volume-high-symbolic", "simple", "everything" };
+  const int sizes[] = { 16, 32, 64 };
+  GtkIconTheme *grown, *full;
+  char **grown_names, **full_names;
+  gsize i, j;
+
+  grown = get_resource_icontheme (none);
+  g_assert_false (gtk_icon_theme_has_icon (grown, "audio-volume-high-symbolic"));
+  gtk_icon_theme_add_resource_path (grown, "/org/gtk/libgtk/icons/");
+  g_assert_true (gtk_icon_theme_has_icon (grown, "audio-volume-high-symbolic"));
+
+  full = get_resource_icontheme (libgtk);
+
+  grown_names = gtk_icon_theme_get_icon_names (grown);
+  full_names = gtk_icon_theme_get_icon_names (full);
+  qsort (grown_names, g_strv_length (grown_names), sizeof (char *), compare_names);
+  qsort (full_names, g_strv_length (full_names), sizeof (char *), compare_names);
+  g_assert_cmpstrv (grown_names, full_names);
+
+  for (i = 0; i < G_N_ELEMENTS (names); i++)
+    for (j = 0; j < G_N_ELEMENTS (sizes); j++)
+      {
+        char *grown_uri = lookup_uri (grown, names[i], sizes[j]);
+        char *full_uri = lookup_uri (full, names[i], sizes[j]);
+
+        g_assert_cmpstr (grown_uri, ==, full_uri);
+        g_free (grown_uri);
+        g_free (full_uri);
+      }
+
+  g_strfreev (grown_names);
+  g_strfreev (full_names);
+  g_object_unref (grown);
+  g_object_unref (full);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -710,6 +795,7 @@ main (int argc, char *argv[])
   g_test_add_func ("/icontheme/svg-size", test_svg_size);
   g_test_add_func ("/icontheme/size", test_size);
   g_test_add_func ("/icontheme/list", test_list);
+  g_test_add_func ("/icontheme/resource-path-append", test_resource_path_append);
   g_test_add_func ("/icontheme/inherit", test_inherit);
   g_test_add_func ("/icontheme/lookup_order0", test_lookup_order0);
   g_test_add_func ("/icontheme/lookup_order1", test_lookup_order1);
