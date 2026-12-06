@@ -33,11 +33,13 @@
 
 #include "gtkimage.h"
 #include "gtkprivate.h"
+#include "gtksettingsprivate.h"
 #include "gtkcssnodeprivate.h"
 #include "gtkwidgetprivate.h"
 #include "gtkcssnumbervalueprivate.h"
 #include "gtkrendericonprivate.h"
 #include "svg/gtksvg.h"
+#include "gtkm3eloading.h"
 
 
 /**
@@ -76,6 +78,12 @@ struct _GtkSpinner
 
   GtkReducedMotion motion;
   guint spinning : 1;
+
+  /* The Material loading indicator (gtkm3eloading.h): when the shape is on, the paintable above stays unused. */
+  gint64 start_time;   /* the motion's origin */
+  gint64 appear_time;  /* the fade-in's origin, moved back when a fade-out is taken over */
+  gint64 stop_time;    /* when it stopped, 0 while it has not: the fade-out's origin */
+  guint tick_id;
 };
 
 struct _GtkSpinnerClass
@@ -122,12 +130,121 @@ gtk_spinner_measure (GtkWidget      *widget,
   *minimum = *natural = gtk_css_number_value_get (style->icon->icon_size, 100);
 }
 
+/* The loading indicator replaces the rotating arc unless the setting says otherwise (the theme contract's
+ * motion.loading.shape-spinner). */
+static gboolean
+use_shape (GtkSpinner *spinner)
+{
+  gboolean shape;
+
+  g_object_get (gtk_widget_get_settings (GTK_WIDGET (spinner)),
+                "gtk-m3e-loading-shape", &shape,
+                NULL);
+
+  return shape;
+}
+
+/* Animations off or reduced motion: the first shape stays still. */
+static gboolean
+shape_is_animated (GtkSpinner *spinner)
+{
+  GtkSettings *settings = gtk_widget_get_settings (GTK_WIDGET (spinner));
+  GtkReducedMotion motion;
+
+  g_object_get (settings, "gtk-interface-reduced-motion", &motion, NULL);
+
+  return gtk_settings_get_enable_animations (settings) &&
+         motion == GTK_REDUCED_MOTION_NO_PREFERENCE;
+}
+
+static gint64
+shape_now (GtkWidget *widget)
+{
+  GdkFrameClock *clock = gtk_widget_get_frame_clock (widget);
+
+  return clock ? gdk_frame_clock_get_frame_time (clock) : g_get_monotonic_time ();
+}
+
+/* The opacity the indicator has now: it fades in when started and out when stopped (the contract's
+ * component.loading-indicator.fade-duration), at once when not animated. */
+static double
+shape_opacity (GtkSpinner *spinner)
+{
+  gint64 now = shape_now (GTK_WIDGET (spinner));
+
+  if (!shape_is_animated (spinner))
+    return spinner->spinning ? 1.0 : 0.0;
+
+  if (spinner->spinning)
+    return m3e_loading_opacity (now - spinner->appear_time, TRUE);
+
+  if (spinner->stop_time == 0)
+    return 0.0;
+
+  return m3e_loading_opacity (now - spinner->stop_time, FALSE);
+}
+
+static gboolean
+shape_tick (GtkWidget     *widget,
+            GdkFrameClock *clock,
+            gpointer       user_data)
+{
+  GtkSpinner *spinner = GTK_SPINNER (widget);
+
+  gtk_widget_queue_draw (widget);
+
+  /* Stopped and faded out: nothing left to draw, the callback ends. */
+  if (!spinner->spinning && shape_opacity (spinner) <= 0.0)
+    {
+      spinner->tick_id = 0;
+      return G_SOURCE_REMOVE;
+    }
+
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+update_shape_tick (GtkSpinner *spinner)
+{
+  GtkWidget *widget = GTK_WIDGET (spinner);
+
+  if ((spinner->spinning || shape_opacity (spinner) > 0.0) && gtk_widget_get_mapped (widget) &&
+      use_shape (spinner) && shape_is_animated (spinner))
+    {
+      if (spinner->tick_id == 0)
+        spinner->tick_id = gtk_widget_add_tick_callback (widget, shape_tick, NULL, NULL);
+    }
+  else if (spinner->tick_id != 0)
+    {
+      gtk_widget_remove_tick_callback (widget, spinner->tick_id);
+      spinner->tick_id = 0;
+    }
+
+  gtk_widget_queue_draw (widget);
+}
+
 static void
 gtk_spinner_snapshot (GtkWidget   *widget,
                       GtkSnapshot *snapshot)
 {
   GtkSpinner *spinner = GTK_SPINNER (widget);
   GtkCssStyle *style = gtk_css_node_get_style (gtk_widget_get_css_node (widget));
+
+  if (use_shape (spinner))
+    {
+      GdkRGBA color;
+
+      /* A stopped spinner shows nothing once it has faded out, like the stock one. */
+      gtk_widget_get_color (widget, &color);
+      m3e_loading_snapshot (snapshot,
+                            gtk_widget_get_width (widget),
+                            gtk_widget_get_height (widget),
+                            &color,
+                            shape_now (widget) - spinner->start_time,
+                            shape_is_animated (spinner),
+                            shape_opacity (spinner));
+      return;
+    }
 
   gtk_css_style_snapshot_icon_paintable (style,
                                          snapshot,
@@ -150,6 +267,14 @@ ensure_paintable (GtkSpinner *spinner)
     {
       spinner->motion = motion;
       g_clear_object (&spinner->paintable);
+    }
+
+  if (use_shape (spinner))
+    {
+      if (spinner->paintable)
+        g_signal_handlers_disconnect_by_func (spinner->paintable, G_CALLBACK (gtk_widget_queue_draw), spinner);
+      g_clear_object (&spinner->paintable);
+      return;
     }
 
   if (spinner->paintable)
@@ -176,6 +301,7 @@ static void
 motion_changed (GtkSpinner *spinner)
 {
   ensure_paintable (spinner);
+  update_shape_tick (spinner);
 }
 
 static void
@@ -186,9 +312,16 @@ gtk_spinner_map (GtkWidget *widget)
   GTK_WIDGET_CLASS (gtk_spinner_parent_class)->map (widget);
 
   ensure_paintable (spinner);
+  update_shape_tick (spinner);
 
   g_signal_connect_swapped (gtk_widget_get_settings (widget),
                             "notify::gtk-interface-reduced-motion",
+                            G_CALLBACK (motion_changed), widget);
+  g_signal_connect_swapped (gtk_widget_get_settings (widget),
+                            "notify::gtk-enable-animations",
+                            G_CALLBACK (motion_changed), widget);
+  g_signal_connect_swapped (gtk_widget_get_settings (widget),
+                            "notify::gtk-m3e-loading-shape",
                             G_CALLBACK (motion_changed), widget);
 }
 
@@ -197,7 +330,14 @@ gtk_spinner_unmap (GtkWidget *widget)
 {
   GtkSpinner *spinner = GTK_SPINNER (widget);
 
-  gtk_svg_pause (spinner->paintable);
+  if (spinner->paintable)
+    gtk_svg_pause (spinner->paintable);
+
+  if (spinner->tick_id != 0)
+    {
+      gtk_widget_remove_tick_callback (widget, spinner->tick_id);
+      spinner->tick_id = 0;
+    }
 
   g_signal_handlers_disconnect_by_func (gtk_widget_get_settings (widget),
                                         motion_changed, widget);
@@ -257,11 +397,31 @@ gtk_spinner_set_spinning (GtkSpinner *spinner,
   if (spinning == spinner->spinning)
     return;
 
+  /* Started while it was still fading out: the fade-in goes on from the opacity it had reached. */
+  if (spinning)
+    {
+      gint64 now = shape_now (GTK_WIDGET (spinner));
+      double reached = shape_opacity (spinner);
+
+      spinner->appear_time = now - (gint64) (reached * M3E_LOADING_FADE_DURATION * 1000);
+      spinner->start_time = now;
+      spinner->stop_time = 0;
+    }
+  else
+    {
+      /* Stopped before the fade-in ended: the fade-out starts from the opacity reached. */
+      double reached = shape_opacity (spinner);
+
+      spinner->stop_time = shape_now (GTK_WIDGET (spinner)) -
+                           (gint64) ((1.0 - reached) * M3E_LOADING_FADE_DURATION * 1000);
+    }
+
   spinner->spinning = spinning;
 
-  if (gtk_widget_get_mapped (GTK_WIDGET (spinner)))
+  if (gtk_widget_get_mapped (GTK_WIDGET (spinner)) && spinner->paintable)
     gtk_svg_set_state (spinner->paintable, spinner->spinning ? 0 : 1);
 
+  update_shape_tick (spinner);
   update_state_flags (spinner);
 
   g_object_notify_by_pspec (G_OBJECT (spinner), props[PROP_SPINNING]);
