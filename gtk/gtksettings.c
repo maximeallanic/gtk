@@ -212,6 +212,7 @@ enum {
   PROP_KEYBOARD_FOCUS_VISIBLE_TIMEOUT,
   PROP_ACCENT_COLOR,
   PROP_M3E_LOADING_SHAPE,
+  PROP_M3E_PAGE_TRANSITIONS,
 
   NUM_PROPERTIES
 };
@@ -1079,6 +1080,17 @@ gtk_settings_class_init (GtkSettingsClass *class)
   pspecs[PROP_M3E_LOADING_SHAPE] = g_param_spec_boolean ("gtk-m3e-loading-shape", NULL, NULL,
                                                          TRUE,
                                                          G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
+
+  /**
+   * GtkSettings:gtk-m3e-page-transitions:
+   *
+   * Whether a `GtkStack` whose application never chose a transition type changes page with a fade through (the old
+   * page fades out, the new one fades in while it grows) instead of at once. Local patch: it mirrors the theme
+   * contract's `motion.page.fade-through`. `gtk-enable-animations` still turns every animation off.
+   */
+  pspecs[PROP_M3E_PAGE_TRANSITIONS] = g_param_spec_boolean ("gtk-m3e-page-transitions", NULL, NULL,
+                                                            TRUE,
+                                                            G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
 
   g_object_class_install_properties (gobject_class, NUM_PROPERTIES, pspecs);
 }

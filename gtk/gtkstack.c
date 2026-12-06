@@ -143,6 +143,23 @@ struct _GtkStackClass {
   GtkWidgetClass parent_class;
 };
 
+/* Fade through, the transition of a stack whose application asked for none (see gtk_stack_start_transition): the page
+ * that leaves fades out over the first FADE_THROUGH_SPLIT of the progress, the one that arrives fades in over the rest
+ * while it grows from FADE_THROUGH_SCALE to 1 (MaterialFadeThrough and FadeThroughProvider of Material Components:
+ * FADE_THROUGH_THRESHOLD 0.35, DEFAULT_START_SCALE 0.92, no scale on the way out; Compose's default AnimatedContent:
+ * fadeOut 90 ms, fadeIn and scaleIn 0.92 over 220 ms). Its time law is the default spatial spring of Material 3
+ * Expressive: the contract token motion.spring.default-spatial (duration 313 ms, cubic-bezier 0.1878 0.0167 0.2225
+ * 1.2043, the curve fitted on stiffness 380 / damping ratio 0.8, contract/tokens.resolved.json). It is not an
+ * element of GtkStackTransitionType: the public type stays NONE. */
+#define GTK_STACK_TRANSITION_FADE_THROUGH 0x4000
+#define FADE_THROUGH_DURATION_MS 313
+#define FADE_THROUGH_X1 0.1878
+#define FADE_THROUGH_Y1 0.0167
+#define FADE_THROUGH_X2 0.2225
+#define FADE_THROUGH_Y2 1.2043
+#define FADE_THROUGH_SPLIT 0.35
+#define FADE_THROUGH_SCALE 0.92
+
 typedef struct {
   GPtrArray *children;
 
@@ -152,6 +169,9 @@ typedef struct {
 
   GtkStackTransitionType transition_type;
   guint transition_duration;
+  /* The application chose a transition type (even NONE), or asked for a page with an explicit one: no implicit fade. */
+  gboolean transition_type_set;
+  gboolean explicit_transition;
 
   GtkStackPage *last_visible_child;
   guint tick_id;
@@ -659,6 +679,10 @@ gtk_stack_pages_is_selected (GtkSelectionModel *model,
   return page == priv->visible_child;
 }
 
+static void set_visible_child_by_name (GtkStack               *stack,
+                                       const char             *name,
+                                       GtkStackTransitionType  transition,
+                                       gboolean                explicit_transition);
 static void set_visible_child (GtkStack               *stack,
                                GtkStackPage           *child_info,
                                GtkStackTransitionType  transition_type,
@@ -1385,6 +1409,32 @@ get_effective_transition_type (GtkStack               *stack,
     }
 }
 
+/* A stack whose application never chose a transition type (NONE is only the default) and never asked for a page with an
+ * explicit one changes page with a fade through: a page that appears or disappears never snaps (GtkSettings
+ * gtk-m3e-page-transitions, on by default; gtk-enable-animations still turns every animation off). With reduced motion
+ * the page cross-fades, as a stack that asked for a transition does. */
+static GtkStackTransitionType
+get_implicit_transition_type (GtkStack *stack)
+{
+  GtkStackPrivate *priv = gtk_stack_get_instance_private (stack);
+  GtkSettings *settings = gtk_widget_get_settings (GTK_WIDGET (stack));
+  GtkReducedMotion reduced_motion;
+  gboolean enabled;
+
+  if (priv->transition_type_set || priv->explicit_transition)
+    return GTK_STACK_TRANSITION_TYPE_NONE;
+
+  g_object_get (settings, "gtk-m3e-page-transitions", &enabled, "gtk-interface-reduced-motion", &reduced_motion, NULL);
+  if (!enabled)
+    return GTK_STACK_TRANSITION_TYPE_NONE;
+
+  if (reduced_motion == GTK_REDUCED_MOTION_REDUCE)
+    return priv->homogeneous[GTK_ORIENTATION_VERTICAL] && priv->homogeneous[GTK_ORIENTATION_HORIZONTAL]
+           ? GTK_STACK_TRANSITION_TYPE_CROSSFADE : GTK_STACK_TRANSITION_TYPE_NONE;
+
+  return GTK_STACK_TRANSITION_FADE_THROUGH;
+}
+
 static void
 gtk_stack_start_transition (GtkStack               *stack,
                             GtkStackTransitionType  transition_type,
@@ -1393,10 +1443,22 @@ gtk_stack_start_transition (GtkStack               *stack,
   GtkStackPrivate *priv = gtk_stack_get_instance_private (stack);
   GtkWidget *widget = GTK_WIDGET (stack);
   GtkStackTransitionType effective_transition_type = GTK_STACK_TRANSITION_TYPE_NONE;
+  guint tracker_duration = priv->transition_duration;
 
   if (gtk_widget_get_mapped (widget) &&
       gtk_settings_get_enable_animations (gtk_widget_get_settings (widget)))
-    effective_transition_type = get_effective_transition_type (stack, transition_type);
+    {
+      effective_transition_type = get_effective_transition_type (stack, transition_type);
+
+      if (effective_transition_type == GTK_STACK_TRANSITION_TYPE_NONE &&
+          transition_type == GTK_STACK_TRANSITION_TYPE_NONE &&
+          transition_duration != 0)
+        {
+          effective_transition_type = get_implicit_transition_type (stack);
+          if (effective_transition_type == GTK_STACK_TRANSITION_FADE_THROUGH)
+            tracker_duration = FADE_THROUGH_DURATION_MS;
+        }
+    }
 
   if (effective_transition_type != GTK_STACK_TRANSITION_TYPE_NONE &&
       transition_duration != 0 &&
@@ -1406,7 +1468,7 @@ gtk_stack_start_transition (GtkStack               *stack,
       priv->first_frame_skipped = FALSE;
       gtk_stack_schedule_ticks (stack);
       gtk_progress_tracker_start (&priv->tracker,
-                                  priv->transition_duration * 1000,
+                                  tracker_duration * 1000,
                                   0,
                                   1.0);
       /* We set overflow to hidden during transitions to avoid
@@ -2104,6 +2166,8 @@ gtk_stack_set_transition_type (GtkStack              *stack,
 
   g_return_if_fail (GTK_IS_STACK (stack));
 
+  priv->transition_type_set = TRUE;
+
   if (priv->transition_type == transition)
     return;
 
@@ -2287,7 +2351,7 @@ gtk_stack_set_visible_child_name (GtkStack   *stack,
 
   g_return_if_fail (GTK_IS_STACK (stack));
 
-  gtk_stack_set_visible_child_full (stack, name, priv->transition_type);
+  set_visible_child_by_name (stack, name, priv->transition_type, FALSE);
 }
 
 /**
@@ -2302,10 +2366,11 @@ gtk_stack_set_visible_child_name (GtkStack   *stack,
  * (see [method@Gtk.Widget.show]) in order to become the visible
  * child of @stack.
  */
-void
-gtk_stack_set_visible_child_full (GtkStack               *stack,
-                                  const char             *name,
-                                  GtkStackTransitionType  transition)
+static void
+set_visible_child_by_name (GtkStack               *stack,
+                           const char             *name,
+                           GtkStackTransitionType  transition,
+                           gboolean                explicit_transition)
 {
   GtkStackPrivate *priv = gtk_stack_get_instance_private (stack);
   GtkStackPage *child_info, *info;
@@ -2335,7 +2400,22 @@ gtk_stack_set_visible_child_full (GtkStack               *stack,
     }
 
   if (gtk_widget_get_visible (child_info->widget))
-    set_visible_child (stack, child_info, transition, priv->transition_duration);
+    {
+      /* The caller named the transition of this change, even when it is NONE: no implicit fade through. */
+      priv->explicit_transition = explicit_transition;
+      set_visible_child (stack, child_info, transition, priv->transition_duration);
+      priv->explicit_transition = FALSE;
+    }
+}
+
+void
+gtk_stack_set_visible_child_full (GtkStack               *stack,
+                                  const char             *name,
+                                  GtkStackTransitionType  transition)
+{
+  g_return_if_fail (GTK_IS_STACK (stack));
+
+  set_visible_child_by_name (stack, name, transition, TRUE);
 }
 
 static void
@@ -2450,6 +2530,60 @@ gtk_stack_snapshot_crossfade (GtkWidget   *widget,
                              priv->visible_child->widget,
                              snapshot);
   gtk_snapshot_pop (snapshot);
+}
+
+/* y of the contract's cubic-bezier at progress x (the CSS timing function: x is time, y is the value). */
+static double
+fade_through_ease (double x)
+{
+  double lo = 0, hi = 1, u = x;
+
+  for (int i = 0; i < 24; i++)
+    {
+      double v = 1 - u;
+      double bx = 3 * v * v * u * FADE_THROUGH_X1 + 3 * v * u * u * FADE_THROUGH_X2 + u * u * u;
+
+      if (bx < x)
+        lo = u;
+      else
+        hi = u;
+      u = (lo + hi) / 2;
+    }
+
+  return 3 * (1 - u) * (1 - u) * u * FADE_THROUGH_Y1 + 3 * (1 - u) * u * u * FADE_THROUGH_Y2 + u * u * u;
+}
+
+static void
+gtk_stack_snapshot_fade_through (GtkWidget   *widget,
+                                 GtkSnapshot *snapshot)
+{
+  GtkStack *stack = GTK_STACK (widget);
+  GtkStackPrivate *priv = gtk_stack_get_instance_private (stack);
+  double progress = fade_through_ease (gtk_progress_tracker_get_progress (&priv->tracker, FALSE));
+  double out_opacity = 1 - CLAMP (progress / FADE_THROUGH_SPLIT, 0, 1);
+  double in_opacity = CLAMP ((progress - FADE_THROUGH_SPLIT) / (1 - FADE_THROUGH_SPLIT), 0, 1);
+  double scale = FADE_THROUGH_SCALE + (1 - FADE_THROUGH_SCALE) * progress;
+  float width = gtk_widget_get_width (widget);
+  float height = gtk_widget_get_height (widget);
+
+  if (priv->last_visible_child && out_opacity > 0)
+    {
+      gtk_snapshot_push_opacity (snapshot, out_opacity);
+      gtk_widget_snapshot_child (widget, priv->last_visible_child->widget, snapshot);
+      gtk_snapshot_pop (snapshot);
+    }
+
+  if (in_opacity > 0)
+    {
+      gtk_snapshot_push_opacity (snapshot, in_opacity);
+      gtk_snapshot_save (snapshot);
+      gtk_snapshot_translate (snapshot, &GRAPHENE_POINT_INIT (width / 2, height / 2));
+      gtk_snapshot_scale (snapshot, scale, scale);
+      gtk_snapshot_translate (snapshot, &GRAPHENE_POINT_INIT (-width / 2, -height / 2));
+      gtk_widget_snapshot_child (widget, priv->visible_child->widget, snapshot);
+      gtk_snapshot_restore (snapshot);
+      gtk_snapshot_pop (snapshot);
+    }
 }
 
 static void
@@ -2676,8 +2810,11 @@ gtk_stack_snapshot (GtkWidget   *widget,
                                       gtk_widget_get_height (widget)
                                   ));
 
-          switch (priv->active_transition_type)
+          switch ((guint) priv->active_transition_type)
             {
+            case GTK_STACK_TRANSITION_FADE_THROUGH:
+              gtk_stack_snapshot_fade_through (widget, snapshot);
+              break;
             case GTK_STACK_TRANSITION_TYPE_CROSSFADE:
               gtk_stack_snapshot_crossfade (widget, snapshot);
               break;
