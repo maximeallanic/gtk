@@ -211,6 +211,7 @@ enum {
   PROP_INTERFACE_REDUCED_MOTION,
   PROP_KEYBOARD_FOCUS_VISIBLE_TIMEOUT,
   PROP_ACCENT_COLOR,
+  PROP_M3E_LOADING_SHAPE,
 
   NUM_PROPERTIES
 };
@@ -1066,6 +1067,18 @@ gtk_settings_class_init (GtkSettingsClass *class)
   pspecs[PROP_ACCENT_COLOR] = g_param_spec_boxed ("gtk-accent-color", NULL, NULL,
                                                   GDK_TYPE_RGBA,
                                                   G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
+
+  /**
+   * GtkSettings:gtk-m3e-loading-shape:
+   *
+   * Whether `GtkSpinner` (and libadwaita's `AdwSpinner`) draws the Material 3
+   * Expressive loading indicator, a loop of seven morphing shapes, instead
+   * of the rotating arc. Local patch: it mirrors the theme contract's
+   * `motion.loading.shape-spinner`.
+   */
+  pspecs[PROP_M3E_LOADING_SHAPE] = g_param_spec_boolean ("gtk-m3e-loading-shape", NULL, NULL,
+                                                         TRUE,
+                                                         G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
 
   g_object_class_install_properties (gobject_class, NUM_PROPERTIES, pspecs);
 }
