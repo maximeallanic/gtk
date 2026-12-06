@@ -6,29 +6,59 @@
 
 #include "gdkwaylandpresentationtime-private.h"
 
+/* Feedbacks requested for the same frame (one per wl_surface drawn in it)
+ * are grouped, so that presenting or discarding a feedback only touches its
+ * own group instead of scanning every pending feedback. The number of
+ * pending feedbacks is unbounded: a compositor may hold them for as long as
+ * the output is off and discard them all at once afterwards.
+ */
+typedef struct _GdkWaylandPresentationGroup GdkWaylandPresentationGroup;
+
 typedef struct _GdkWaylandPresentationFrame
 {
   GdkWaylandPresentationTime *self;
+  GdkWaylandPresentationGroup *group;
   struct wp_presentation_feedback *feedback;
+} GdkWaylandPresentationFrame;
+
+struct _GdkWaylandPresentationGroup
+{
   GdkFrameClock *frame_clock;
   gint64 frame_number;
-} GdkWaylandPresentationFrame;
+  GPtrArray *frames;
+};
 
 static void
 gdk_wayland_presentation_frame_free (GdkWaylandPresentationFrame *frame)
 {
   g_clear_pointer (&frame->feedback, wp_presentation_feedback_destroy);
-  g_clear_object (&frame->frame_clock);
+  frame->group = NULL;
   frame->self = NULL;
   g_free (frame);
 }
 
-static gboolean
-gdk_wayland_presentation_frame_same_frame (const void *a_,
-                                           const void *b_)
+static void
+gdk_wayland_presentation_group_free (GdkWaylandPresentationGroup *group)
 {
-  const GdkWaylandPresentationFrame *a = (const GdkWaylandPresentationFrame *) a_;
-  const GdkWaylandPresentationFrame *b = (const GdkWaylandPresentationFrame *) b_;
+  g_clear_pointer (&group->frames, g_ptr_array_unref);
+  g_clear_object (&group->frame_clock);
+  g_free (group);
+}
+
+static guint
+gdk_wayland_presentation_group_hash (gconstpointer group_)
+{
+  const GdkWaylandPresentationGroup *group = group_;
+
+  return g_direct_hash (group->frame_clock) ^ g_int64_hash (&group->frame_number);
+}
+
+static gboolean
+gdk_wayland_presentation_group_equal (gconstpointer a_,
+                                      gconstpointer b_)
+{
+  const GdkWaylandPresentationGroup *a = a_;
+  const GdkWaylandPresentationGroup *b = b_;
 
   return a->frame_clock == b->frame_clock &&
          a->frame_number == b->frame_number;
@@ -37,7 +67,7 @@ gdk_wayland_presentation_frame_same_frame (const void *a_,
 struct _GdkWaylandPresentationTime
 {
   GdkWaylandDisplay *display;
-  GPtrArray *frames;
+  GHashTable *groups;
 };
 
 GdkWaylandPresentationTime *
@@ -49,7 +79,10 @@ gdk_wayland_presentation_time_new (GdkWaylandDisplay *display)
 
   self = g_new0 (GdkWaylandPresentationTime, 1);
   self->display = g_object_ref (display);
-  self->frames = g_ptr_array_new_with_free_func ((GDestroyNotify)gdk_wayland_presentation_frame_free);
+  self->groups = g_hash_table_new_full (gdk_wayland_presentation_group_hash,
+                                        gdk_wayland_presentation_group_equal,
+                                        NULL,
+                                        (GDestroyNotify) gdk_wayland_presentation_group_free);
 
   return self;
 }
@@ -57,7 +90,7 @@ gdk_wayland_presentation_time_new (GdkWaylandDisplay *display)
 void
 gdk_wayland_presentation_time_free (GdkWaylandPresentationTime *self)
 {
-  g_clear_pointer (&self->frames, g_ptr_array_unref);
+  g_clear_pointer (&self->groups, g_hash_table_unref);
   g_clear_object (&self->display);
   g_free (self);
 }
@@ -102,42 +135,32 @@ gdk_wayland_presentation_feedback_presented (void                            *da
                                              uint32_t                         flags)
 {
   GdkWaylandPresentationFrame *frame = data;
-  GdkWaylandPresentationTime *self;
-  uint32_t pos;
+  GdkWaylandPresentationGroup *group;
   uint64_t presentation_time;
 
   g_assert (frame != NULL);
   g_assert (frame->self != NULL);
 
-  self = frame->self;
+  group = frame->group;
 
   presentation_time = time_from_wayland (tv_sec_hi, tv_sec_lo, tv_nsec);
   if (presentation_time != 0)
     {
-      gdk_frame_clock_presented (frame->frame_clock,
-                                 frame->frame_number,
+      gdk_frame_clock_presented (group->frame_clock,
+                                 group->frame_number,
                                  presentation_time,
                                  refresh);
     }
   else
     {
-      gdk_frame_clock_submitted (frame->frame_clock,
-                                 frame->frame_number,
+      gdk_frame_clock_submitted (group->frame_clock,
+                                 group->frame_number,
                                  refresh);
     }
 
-  if (g_ptr_array_find (frame->self->frames, frame, &pos))
-    g_ptr_array_steal_index_fast (frame->self->frames, pos);
-
-  while (g_ptr_array_find_with_equal_func (frame->self->frames,
-                                           frame,
-                                           gdk_wayland_presentation_frame_same_frame,
-                                           &pos))
-    {
-      g_ptr_array_remove_index_fast (self->frames, pos);
-    }
-
-  gdk_wayland_presentation_frame_free (frame);
+  /* The frame is on screen: the other feedbacks of the group are moot.
+   * Removing the group frees all of them, this one included. */
+  g_hash_table_remove (frame->self->groups, group);
 }
 
 static void
@@ -145,23 +168,23 @@ gdk_wayland_presentation_feedback_discarded (void                            *da
                                              struct wp_presentation_feedback *feedback)
 {
   GdkWaylandPresentationFrame *frame = data;
-  uint32_t pos;
+  GdkWaylandPresentationTime *self;
+  GdkWaylandPresentationGroup *group;
 
   g_assert (frame != NULL);
   g_assert (frame->self != NULL);
 
-  if (g_ptr_array_find (frame->self->frames, frame, &pos))
-    g_ptr_array_steal_index_fast (frame->self->frames, pos);
+  self = frame->self;
+  group = frame->group;
 
-  if (!g_ptr_array_find_with_equal_func (frame->self->frames,
-                                         frame,
-                                         gdk_wayland_presentation_frame_same_frame,
-                                         NULL))
+  /* Frees the frame. */
+  g_ptr_array_remove_fast (group->frames, frame);
+
+  if (group->frames->len == 0)
     {
-      gdk_frame_clock_discarded (frame->frame_clock, frame->frame_number);
+      gdk_frame_clock_discarded (group->frame_clock, group->frame_number);
+      g_hash_table_remove (self->groups, group);
     }
-
-  gdk_wayland_presentation_frame_free (frame);
 }
 
 static const struct wp_presentation_feedback_listener gdk_wayland_presentation_feedback_listener = {
@@ -178,6 +201,8 @@ gdk_wayland_presentation_time_track (GdkWaylandPresentationTime *self,
 {
   struct wp_presentation_feedback *feedback;
   GdkWaylandPresentationFrame *frame;
+  GdkWaylandPresentationGroup key = { frame_clock, frame_number, NULL };
+  GdkWaylandPresentationGroup *group;
 
   g_return_if_fail (self != NULL);
   g_return_if_fail (surface != NULL);
@@ -188,13 +213,22 @@ gdk_wayland_presentation_time_track (GdkWaylandPresentationTime *self,
   if (!(feedback = wp_presentation_feedback (self->display->presentation, surface)))
     return;
 
+  group = g_hash_table_lookup (self->groups, &key);
+  if (group == NULL)
+    {
+      group = g_new0 (GdkWaylandPresentationGroup, 1);
+      group->frame_clock = g_object_ref (frame_clock);
+      group->frame_number = frame_number;
+      group->frames = g_ptr_array_new_with_free_func ((GDestroyNotify) gdk_wayland_presentation_frame_free);
+      g_hash_table_add (self->groups, group);
+    }
+
   frame = g_new0 (GdkWaylandPresentationFrame, 1);
   frame->self = self;
-  frame->frame_clock = g_object_ref (frame_clock);
-  frame->frame_number = frame_number;
+  frame->group = group;
   frame->feedback = g_steal_pointer (&feedback);
 
-  g_ptr_array_add (self->frames, frame);
+  g_ptr_array_add (group->frames, frame);
 
   wp_presentation_feedback_add_listener (frame->feedback,
                                          &gdk_wayland_presentation_feedback_listener,
