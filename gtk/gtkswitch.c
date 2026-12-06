@@ -89,6 +89,8 @@
 #include "gtksettingsprivate.h"
 #include "gtkwidgetprivate.h"
 
+#include <math.h>
+
 typedef struct _GtkSwitchClass   GtkSwitchClass;
 
 struct _GtkSwitch
@@ -101,6 +103,7 @@ struct _GtkSwitch
   GtkGesture *click_gesture;
 
   double handle_pos;
+  double slide_from;
   guint tick_id;
 
   guint state                 : 1;
@@ -171,52 +174,74 @@ gtk_switch_end_toggle_animation (GtkSwitch *self)
     }
 }
 
+/* The handle slides like Material's switch (SwitchCompat, which
+ * MaterialSwitch extends): 250 ms on an accelerate-decelerate curve, from
+ * where it is shown to the side of the new value. The value changes when
+ * the slide starts, so the colours of the new state come with the handle
+ * instead of after it.
+ */
+#define ANIMATION_DURATION 250
+
 static gboolean
 gtk_switch_on_frame_clock_update (GtkWidget     *widget,
                                   GdkFrameClock *clock,
                                   gpointer       user_data)
 {
   GtkSwitch *self = GTK_SWITCH (widget);
-  double progress;
+  double target, t;
+
+  target = is_right_side (widget, self->is_active) ? 1.0 : 0.0;
 
   gtk_progress_tracker_advance_frame (&self->tracker,
                                       gdk_frame_clock_get_frame_time (clock));
 
-  if (gtk_progress_tracker_get_state (&self->tracker) != GTK_PROGRESS_STATE_AFTER)
+  if (gtk_progress_tracker_get_state (&self->tracker) == GTK_PROGRESS_STATE_AFTER)
     {
-      progress = gtk_progress_tracker_get_ease_out_cubic (&self->tracker, FALSE);
-      if (is_right_side (widget, self->is_active))
-        self->handle_pos = 1.0 - progress;
-      else
-        self->handle_pos = progress;
-    }
-  else
-    {
-      gtk_switch_set_active (self, !self->is_active);
+      self->handle_pos = target;
+      self->tick_id = 0;
+      gtk_widget_queue_allocate (widget);
+
+      return G_SOURCE_REMOVE;
     }
 
-  gtk_widget_queue_allocate (GTK_WIDGET (self));
+  /* AccelerateDecelerateInterpolator */
+  t = gtk_progress_tracker_get_progress (&self->tracker, FALSE);
+  self->handle_pos = self->slide_from + (target - self->slide_from) * (0.5 - cos (G_PI * t) / 2.0);
+  gtk_widget_queue_allocate (widget);
 
   return G_SOURCE_CONTINUE;
 }
 
-#define ANIMATION_DURATION 100
+static void
+gtk_switch_slide_to (GtkSwitch *self,
+                     gboolean   active)
+{
+  GtkWidget *widget = GTK_WIDGET (self);
+  double from = self->handle_pos;
+
+  gtk_switch_set_active (self, active);
+
+  if (!gtk_settings_get_enable_animations (gtk_widget_get_settings (widget)) ||
+      !gtk_widget_get_mapped (widget) ||
+      from == self->handle_pos)
+    {
+      gtk_widget_queue_allocate (widget);
+      return;
+    }
+
+  self->slide_from = from;
+  self->handle_pos = from;
+  gtk_progress_tracker_start (&self->tracker, 1000 * ANIMATION_DURATION, 0, 1.0);
+  if (self->tick_id == 0)
+    self->tick_id = gtk_widget_add_tick_callback (widget,
+                                                  gtk_switch_on_frame_clock_update,
+                                                  NULL, NULL);
+}
 
 static void
 gtk_switch_begin_toggle_animation (GtkSwitch *self)
 {
-  if (gtk_settings_get_enable_animations (gtk_widget_get_settings (GTK_WIDGET (self))))
-    {
-      gtk_progress_tracker_start (&self->tracker, 1000 * ANIMATION_DURATION, 0, 1.0);
-      if (self->tick_id == 0)
-        self->tick_id = gtk_widget_add_tick_callback (GTK_WIDGET (self),
-                                                      gtk_switch_on_frame_clock_update,
-                                                      NULL, NULL);
-    }
-  else
-    {
-      gtk_switch_set_active (self, !self->is_active);
-    }
+  gtk_switch_slide_to (self, !self->is_active);
 }
 
 static void
@@ -273,6 +298,7 @@ gtk_switch_pan_gesture_pan (GtkGesturePan   *gesture,
     offset = -offset;
 
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  gtk_switch_end_toggle_animation (self);
 
   if (is_right_side (widget, self->is_active))
     offset += width / 2;
@@ -312,9 +338,8 @@ gtk_switch_pan_gesture_drag_end (GtkGestureDrag *gesture,
   else
     return;
 
-  self->handle_pos = is_right_side (widget, active) ? 1.0 : 0.0;
-  gtk_switch_set_active (self, active);
-  gtk_widget_queue_allocate (widget);
+  /* From where the drag left the handle */
+  gtk_switch_slide_to (self, active);
 }
 
 static void
@@ -782,13 +807,14 @@ gtk_switch_set_active (GtkSwitch *self,
 {
   g_return_if_fail (GTK_IS_SWITCH (self));
 
-  gtk_switch_end_toggle_animation (self);
-
   is_active = !!is_active;
 
+  /* Setting the same value again (a binding writing it back) must not stop a slide */
   if (self->is_active != is_active)
     {
       gboolean handled;
+
+      gtk_switch_end_toggle_animation (self);
 
       self->is_active = is_active;
 
