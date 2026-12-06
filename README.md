@@ -1,3 +1,27 @@
+# Local patches for gtk (branch of the M3E desktop)
+
+This branch is **not upstream**. It is the upstream tag `4.24.1` plus, as one commit per patch, the patches that the
+[M3E desktop](https://github.com/maximeallanic/m3e-gnome) applies to the Debian package of gtk. They are published so that
+anyone can read, reuse or rebase them. Each commit message says what the patch does; the last paragraph names the patch file.
+
+What the branch carries (17 patches, applied in this order on `4.24.1`):
+
+- Material 3 Expressive motion and shape, tied to the theme: popover fade-out, translucent pre-edit fade-in, notebook and switch
+  indicators that slide, a stack that fades through by default, the Material loading indicator (GtkSpinner), the tiled-window edge.
+  These follow the design of the M3E theme and its motion tokens; GTK has no Material theme, so they are not proposed upstream.
+- `GtkTextView:input-hints` defaults to spellcheck, so that a local input-method engine can tell prose fields from other fields.
+- Bug fixes that do not depend on the theme, sent upstream as merge requests to GNOME/gtk: icon theme loaded once (!10823),
+  `.read-only` class (!10824), AT-SPI context realized twice (!10825), reloading `gtk.css` when it changes (!10826, draft, #3409).
+- Bug fixes not sent upstream: glyph atlas size from the hinted outline (upstream already tracks the symptom in #7400, #8395, #8340
+  and has its own attempts), menu section box observing a thrown-away model (overlaps !10734).
+- Two patches that are already upstream in 4.25 (preedit alpha, presentation-time feedbacks) because Debian's 4.24.1 does not have them.
+
+The patches were written with an AI assistant (Claude) and reviewed and tested by the maintainer of this fork on one machine
+(Debian, GNOME 51). They are provided as is, under the licence of the project. Patches that fix a bug independent of the
+theme are sent upstream as merge requests; this branch keeps them too so that the set stays buildable as a whole.
+
+---
+
 GTK — The GTK toolkit
 =====================
 
