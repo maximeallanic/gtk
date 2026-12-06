@@ -206,6 +206,29 @@ gtk_popover_item_activate (GtkWidget *button,
     }
 }
 
+/*< private >
+ * gtk_menu_section_box_discard:
+ * @widget: a widget its owner throws away
+ *
+ * Makes @widget and every `GtkMenuSectionBox` below it stop observing the menu model. The owner of a box that it removes
+ * from its stack (the popover that rebuilds its contents, a submenu that leaves the model) calls this before it lets go
+ * of it, because letting go does not end the box: the accessibility tree, the focus chain or a running transition may
+ * keep the widget alive for a while, and a tracker that is still connected would then call back a box that is in no
+ * stack any more, on the next change of the model (gtk_stack_get_child_by_name() on a NULL stack, then a crash in
+ * gtk_menu_section_box_insert_func()).
+ */
+void
+gtk_menu_section_box_discard (GtkWidget *widget)
+{
+  GtkWidget *child;
+
+  if (GTK_IS_MENU_SECTION_BOX (widget))
+    g_clear_pointer (&GTK_MENU_SECTION_BOX (widget)->tracker, gtk_menu_tracker_free);
+
+  for (child = gtk_widget_get_first_child (widget); child != NULL; child = gtk_widget_get_next_sibling (child))
+    gtk_menu_section_box_discard (child);
+}
+
 static void
 gtk_menu_section_box_remove_func (int      position,
                                   gpointer user_data)
@@ -231,7 +254,10 @@ gtk_menu_section_box_remove_func (int      position,
       stack = gtk_widget_get_ancestor (GTK_WIDGET (box->toplevel), GTK_TYPE_STACK);
       subbox = gtk_stack_get_child_by_name (GTK_STACK (stack), gtk_menu_tracker_item_get_label (item));
       if (subbox != NULL)
-        gtk_stack_remove (GTK_STACK (stack), subbox);
+        {
+          gtk_menu_section_box_discard (subbox);
+          gtk_stack_remove (GTK_STACK (stack), subbox);
+        }
     }
 
   gtk_box_remove (GTK_BOX (box->item_box), widget);

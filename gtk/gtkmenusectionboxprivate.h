@@ -44,6 +44,8 @@ void                    gtk_menu_section_box_new_toplevel               (GtkPopo
                                                                          GMenuModel          *model,
                                                                          GtkPopoverMenuFlags  flags);
 
+void                    gtk_menu_section_box_discard                    (GtkWidget           *widget);
+
 gboolean                gtk_menu_section_box_add_custom                 (GtkPopoverMenu *popover,
                                                                          GtkWidget      *child,
                                                                          const char     *id);

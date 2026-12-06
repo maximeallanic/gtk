@@ -706,7 +706,10 @@ gtk_popover_menu_rebuild_contents (GtkPopoverMenu *popover)
 
   stack = gtk_popover_menu_get_stack (popover);
   while ((child = gtk_widget_get_first_child (stack)))
-    gtk_stack_remove (GTK_STACK (stack), child);
+    {
+      gtk_menu_section_box_discard (child);
+      gtk_stack_remove (GTK_STACK (stack), child);
+    }
 
   if (popover->model)
     gtk_menu_section_box_new_toplevel (popover, popover->model, popover->flags);
