@@ -60,6 +60,7 @@
 #include "gtktextviewchildprivate.h"
 #include "gtkpopover.h"
 #include "gtkprivate.h"
+#include "gtkpreeditfadeprivate.h"
 #include "gtktextbufferprivate.h"
 #include "gtktextutilprivate.h"
 #include "gtktypebuiltins.h"
@@ -223,6 +224,7 @@ enum
 
 struct _GtkTextViewPrivate
 {
+  GtkPreeditFade preedit_fade;
   GtkTextLayout *layout;
   GtkTextBuffer *buffer;
 
@@ -591,6 +593,7 @@ static void     gtk_text_view_commit_handler               (GtkIMContext  *conte
 static void     gtk_text_view_commit_text                  (GtkTextView   *text_view,
                                                             const char    *text,
                                                             guint32        timestamp);
+static void     gtk_text_view_preedit_fade_step            (GtkWidget     *widget);
 static void     gtk_text_view_preedit_start_handler        (GtkIMContext  *context,
                                                             GtkTextView   *text_view);
 static void     gtk_text_view_preedit_changed_handler      (GtkIMContext  *context,
@@ -1993,6 +1996,7 @@ gtk_text_view_init (GtkTextView *text_view)
   text_view->priv = gtk_text_view_get_instance_private (text_view);
   priv = text_view->priv;
 
+  gtk_preedit_fade_init (&priv->preedit_fade, gtk_text_view_preedit_fade_step);
   gtk_widget_set_focusable (widget, TRUE);
   gtk_widget_set_overflow (widget, GTK_OVERFLOW_HIDDEN);
 
@@ -4065,6 +4069,7 @@ gtk_text_view_dispose (GObject *object)
     }
 
   gtk_im_context_set_client_widget (priv->im_context, NULL);
+  gtk_preedit_fade_clear (&priv->preedit_fade, GTK_WIDGET (text_view));
   gtk_text_view_remove_validate_idles (text_view);
   gtk_text_view_set_buffer (text_view, NULL);
   gtk_text_view_destroy_layout (text_view);
@@ -8819,6 +8824,27 @@ gtk_text_view_commit_text (GtkTextView   *text_view,
 }
 
 static void
+gtk_text_view_preedit_fade_step (GtkWidget *widget)
+{
+  GtkTextView *text_view = GTK_TEXT_VIEW (widget);
+  GtkTextViewPrivate *priv = text_view->priv;
+  PangoAttrList *attrs, *shown;
+  char *str;
+  int cursor_pos;
+
+  if (!priv->layout)
+    return;
+
+  /* The layout holds the faded attributes: give it the pre-edit again with the alpha of this frame. */
+  gtk_im_context_get_preedit_string (priv->im_context, &str, &attrs, &cursor_pos);
+  shown = gtk_preedit_fade_apply (&priv->preedit_fade, attrs);
+  gtk_text_layout_set_preedit_string (priv->layout, str, shown, cursor_pos);
+  g_clear_pointer (&shown, pango_attr_list_unref);
+  g_clear_pointer (&attrs, pango_attr_list_unref);
+  g_free (str);
+}
+
+static void
 gtk_text_view_preedit_start_handler (GtkIMContext *context,
                                      GtkTextView  *self)
 {
@@ -8864,8 +8890,15 @@ gtk_text_view_preedit_changed_handler (GtkIMContext *context,
 
   g_signal_emit (text_view, signals[PREEDIT_CHANGED], 0, str);
 
+  gtk_preedit_fade_update (&priv->preedit_fade, GTK_WIDGET (text_view), str, attrs);
+
   if (priv->layout)
-    gtk_text_layout_set_preedit_string (priv->layout, str, attrs, cursor_pos);
+    {
+      PangoAttrList *shown = gtk_preedit_fade_apply (&priv->preedit_fade, attrs);
+
+      gtk_text_layout_set_preedit_string (priv->layout, str, shown, cursor_pos);
+      g_clear_pointer (&shown, pango_attr_list_unref);
+    }
   if (gtk_widget_has_focus (GTK_WIDGET (text_view)))
     gtk_text_view_scroll_mark_onscreen (text_view,
 					gtk_text_buffer_get_insert (get_buffer (text_view)));

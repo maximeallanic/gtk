@@ -56,6 +56,7 @@
 #include "gtkpangoprivate.h"
 #include "gtkpopovermenu.h"
 #include "gtkprivate.h"
+#include "gtkpreeditfadeprivate.h"
 #include "gtkrenderbackgroundprivate.h"
 #include "gtkrenderborderprivate.h"
 #include "gtkrenderlayoutprivate.h"
@@ -300,6 +301,7 @@ struct _GtkTextPrivate
 
   guint         activates_default       : 1;
   guint         cache_includes_preedit  : 1;
+  GtkPreeditFade preedit_fade;
   guint         change_count            : 8;
   guint         in_click                : 1; /* Flag so we don't select all when clicking in entry to focus in */
   guint         invisible_char_set      : 1;
@@ -590,6 +592,7 @@ static PangoLayout *gtk_text_ensure_layout            (GtkText       *self,
                                                        gboolean       include_preedit);
 static void         gtk_text_reset_layout             (GtkText       *self);
 static void         gtk_text_recompute                (GtkText       *self);
+static void         gtk_text_preedit_fade_step        (GtkWidget     *widget);
 static int          gtk_text_find_position            (GtkText       *self,
                                                        int            x);
 static void         gtk_text_get_cursor_locations     (GtkText       *self,
@@ -2022,6 +2025,7 @@ gtk_text_init (GtkText *self)
   gtk_widget_set_focusable (GTK_WIDGET (self), TRUE);
   gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_HIDDEN);
 
+  gtk_preedit_fade_init (&priv->preedit_fade, gtk_text_preedit_fade_step);
   priv->editable = TRUE;
   priv->visible = TRUE;
   priv->dnd_position = -1;
@@ -2132,6 +2136,13 @@ gtk_text_init (GtkText *self)
 }
 
 static void
+gtk_text_preedit_fade_step (GtkWidget *widget)
+{
+  /* The layout holds the faded attributes: build it again. */
+  gtk_text_recompute (GTK_TEXT (widget));
+}
+
+static void
 gtk_text_dispose (GObject *object)
 {
   GtkText *self = GTK_TEXT (object);
@@ -2141,6 +2152,7 @@ gtk_text_dispose (GObject *object)
   priv->current_pos = priv->selection_bound = 0;
   gtk_text_reset_im_context (self);
   gtk_text_reset_layout (self);
+  gtk_preedit_fade_clear (&priv->preedit_fade, GTK_WIDGET (self));
 
   if (priv->blink_tick)
     {
@@ -4516,13 +4528,16 @@ gtk_text_preedit_changed_cb (GtkIMContext *context,
   if (priv->editable)
     {
       char *preedit_string;
+      PangoAttrList *preedit_attrs;
       int cursor_pos;
 
       gtk_text_obscure_mouse_cursor (self);
 
       gtk_im_context_get_preedit_string (priv->im_context,
-                                         &preedit_string, NULL,
+                                         &preedit_string, &preedit_attrs,
                                          &cursor_pos);
+      gtk_preedit_fade_update (&priv->preedit_fade, GTK_WIDGET (self), preedit_string, preedit_attrs);
+      g_clear_pointer (&preedit_attrs, pango_attr_list_unref);
       g_signal_emit (self, signals[PREEDIT_CHANGED], 0, preedit_string);
       priv->preedit_length = strlen (preedit_string);
       priv->preedit_length_c = g_utf8_strlen (preedit_string, -1);
@@ -4728,6 +4743,7 @@ gtk_text_create_layout (GtkText  *self,
   char *preedit_string = NULL;
   int preedit_length = 0;
   PangoAttrList *preedit_attrs = NULL;
+  PangoAttrList *shown_attrs = NULL;
   char *display_text;
   guint n_bytes;
 
@@ -4758,7 +4774,8 @@ gtk_text_create_layout (GtkText  *self,
       pos = g_utf8_offset_to_pointer (display_text, priv->current_pos) - display_text;
       g_string_insert (tmp_string, pos, preedit_string);
       pango_layout_set_text (layout, tmp_string->str, tmp_string->len);
-      pango_attr_list_splice (tmp_attrs, preedit_attrs, pos, preedit_length);
+      shown_attrs = gtk_preedit_fade_apply (&priv->preedit_fade, preedit_attrs);
+      pango_attr_list_splice (tmp_attrs, shown_attrs, pos, preedit_length);
       g_string_free (tmp_string, TRUE);
     }
   else
@@ -4777,6 +4794,7 @@ gtk_text_create_layout (GtkText  *self,
   g_free (display_text);
 
   pango_attr_list_unref (preedit_attrs);
+  g_clear_pointer (&shown_attrs, pango_attr_list_unref);
   pango_attr_list_unref (tmp_attrs);
 
   return layout;

@@ -322,6 +322,7 @@ gtk_public_sources = files([
   'gtkpadcontroller.c',
   'gtkpaned.c',
   'gtkpasswordentry.c',
+  'gtkpreeditfade.c',
   'gtkpasswordentrybuffer.c',
   'gtkpicture.c',
   'gtkpopover.c',
