@@ -25,6 +25,7 @@
 #include "config.h"
 
 #include "gtkwidgetprivate.h"
+#include "gtkpopoverprivate.h"
 
 #include "gtkaccelgroupprivate.h"
 #include "gtkaccessibleprivate.h"
@@ -2868,6 +2869,11 @@ gtk_widget_show (GtkWidget *widget)
       gtk_widget_pop_verify_invariants (widget);
       g_object_unref (widget);
     }
+  else if (GTK_IS_POPOVER (widget))
+    {
+      /* Shown again while it was still fading out (local patch). */
+      _gtk_popover_resume_show (GTK_POPOVER (widget));
+    }
 }
 
 static void
@@ -2902,6 +2908,11 @@ gtk_widget_hide (GtkWidget *widget)
   GtkWidgetPrivate *priv = gtk_widget_get_instance_private (widget);
 
   g_return_if_fail (GTK_IS_WIDGET (widget));
+
+  /* A popover on screen fades out before it is hidden (local patch). */
+  if (GTK_IS_POPOVER (widget) && _gtk_widget_get_visible (widget) &&
+      _gtk_popover_defer_hide (GTK_POPOVER (widget)))
+    return;
 
   if (_gtk_widget_get_visible (widget))
     {

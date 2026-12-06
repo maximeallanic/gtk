@@ -6,7 +6,7 @@ window.background:dir(ltr)
           box.horizontal:dir(ltr)
             cellview:dir(ltr)
             arrow:dir(ltr)
-      [popover.background.menu:dir(ltr)]
+      [popover.background.m3e-origin-top.menu:dir(ltr)]
         contents:dir(ltr)
           scrolledwindow:dir(ltr)
             viewport:dir(ltr)
@@ -48,7 +48,7 @@ window.background:dir(ltr)
         button.combo:dir(ltr)
           box.horizontal:dir(ltr)
             arrow:dir(ltr)
-      [popover.background.menu:dir(ltr)]
+      [popover.background.m3e-origin-top.menu:dir(ltr)]
         contents:dir(ltr)
           scrolledwindow:dir(ltr)
             viewport:dir(ltr)

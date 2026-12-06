@@ -23,5 +23,8 @@ G_BEGIN_DECLS
 
 GtkWidget *gtk_popover_get_contents_widget (GtkPopover *popover);
 
+gboolean   _gtk_popover_defer_hide         (GtkPopover *popover);
+void       _gtk_popover_resume_show        (GtkPopover *popover);
+
 G_END_DECLS
 

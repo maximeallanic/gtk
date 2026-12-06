@@ -146,6 +146,8 @@
 #include "gtktooltipprivate.h"
 #include "gtkcssboxesimplprivate.h"
 #include "gtknativeprivate.h"
+#include "gtkprogresstrackerprivate.h"
+#include "gtksettingsprivate.h"
 
 #include "gtkroundedboxprivate.h"
 #include "gsk/gskrendererprivate.h"
@@ -163,6 +165,16 @@
 #define TAIL_HEIGHT     12
 
 #define POS_IS_VERTICAL(p) ((p) == GTK_POS_TOP || (p) == GTK_POS_BOTTOM)
+
+/* Exit of a popover: it fades out, without scale, then is hidden (Compose's DropdownMenu and Tooltip leave with
+ * their alpha only). Its time law is the contract's fast effects spring of Material 3 Expressive: the token
+ * motion.spring.fast-effects (duration 103 ms, cubic-bezier 0.2352 0.1637 0.1936 0.9434, the curve fitted on
+ * stiffness 3800 / damping ratio 1; contract/tokens.resolved.json), the one the entrance fades in on. */
+#define POPOVER_EXIT_DURATION_MS 103
+#define POPOVER_EXIT_X1 0.2352
+#define POPOVER_EXIT_Y1 0.1637
+#define POPOVER_EXIT_X2 0.1936
+#define POPOVER_EXIT_Y2 0.9434
 
 typedef struct {
   GdkSurface *surface;
@@ -191,6 +203,16 @@ typedef struct {
   GdkPopupLayout *layout;
   GdkRectangle final_rect;
   GtkPositionType final_position;
+
+  /* Exit and re-entry fade: the popover stays visible and mapped while `opacity` runs to 0 (exiting), or back to 1
+   * when it is shown again meanwhile. */
+  gboolean exiting;
+  gboolean closing;
+  double opacity;
+  double fade_from;
+  double fade_to;
+  guint fade_tick_id;
+  GtkProgressTracker fade_tracker;
 } GtkPopoverPrivate;
 
 enum {
@@ -387,6 +409,27 @@ did_flip_vertically (GdkGravity original_gravity,
   return FALSE;
 }
 
+/* The edge of the popover that touches its anchor is where an entrance grows from: a popover that opened above its
+ * anchor (GTK flipped it, or its position is top) grows from its bottom edge, not from its top. The theme reads the
+ * class (m3e-origin-top, -bottom, -left, -right) for `transform-origin`; the position is known once the surface has
+ * been laid out. */
+static void
+update_origin_class (GtkPopover *popover)
+{
+  GtkPopoverPrivate *priv = gtk_popover_get_instance_private (popover);
+  /* The popover sits on `sides[i]` of its anchor: it is the edge facing the other way that touches the anchor. */
+  static const GtkPositionType sides[] = { GTK_POS_RIGHT, GTK_POS_LEFT, GTK_POS_BOTTOM, GTK_POS_TOP };
+  static const char *const classes[] = { "m3e-origin-left", "m3e-origin-right", "m3e-origin-top", "m3e-origin-bottom" };
+
+  for (int i = 0; i < 4; i++)
+    {
+      if (sides[i] == priv->final_position)
+        gtk_widget_add_css_class (GTK_WIDGET (popover), classes[i]);
+      else
+        gtk_widget_remove_css_class (GTK_WIDGET (popover), classes[i]);
+    }
+}
+
 static void
 update_popover_layout (GtkPopover     *popover,
                        GdkPopupLayout *layout,
@@ -447,6 +490,9 @@ update_popover_layout (GtkPopover     *popover,
       g_assert_not_reached ();
       break;
     }
+
+  if (priv->final_position != position)
+    update_origin_class (popover);
 
   if (priv->final_position != position ||
       priv->final_rect.width != width ||
@@ -1071,6 +1117,8 @@ gtk_popover_init (GtkPopover *popover)
   gtk_widget_set_overflow (priv->contents_widget, GTK_OVERFLOW_HIDDEN);
 
   gtk_widget_add_css_class (widget, "background");
+  priv->opacity = 1;
+  update_origin_class (popover);
 
   add_actions (popover);
 }
@@ -1171,6 +1219,154 @@ gtk_popover_focus (GtkWidget        *widget,
     }
 }
 
+/* y of the contract's cubic-bezier at progress x (the CSS timing function: x is time, y is the value). */
+static double
+exit_ease (double x)
+{
+  double lo = 0, hi = 1, u = x;
+
+  for (int i = 0; i < 24; i++)
+    {
+      double v = 1 - u;
+      double bx = 3 * v * v * u * POPOVER_EXIT_X1 + 3 * v * u * u * POPOVER_EXIT_X2 + u * u * u;
+
+      if (bx < x)
+        lo = u;
+      else
+        hi = u;
+      u = (lo + hi) / 2;
+    }
+
+  return 3 * (1 - u) * (1 - u) * u * POPOVER_EXIT_Y1 + 3 * (1 - u) * u * u * POPOVER_EXIT_Y2 + u * u * u;
+}
+
+static void
+stop_fade (GtkPopover *popover)
+{
+  GtkPopoverPrivate *priv = gtk_popover_get_instance_private (popover);
+
+  if (priv->fade_tick_id != 0)
+    {
+      gtk_widget_remove_tick_callback (GTK_WIDGET (popover), priv->fade_tick_id);
+      priv->fade_tick_id = 0;
+    }
+
+  priv->exiting = FALSE;
+  priv->opacity = 1;
+  if (priv->contents_widget)
+    gtk_widget_set_can_target (priv->contents_widget, TRUE);
+}
+
+static gboolean
+fade_tick_cb (GtkWidget     *widget,
+              GdkFrameClock *frame_clock,
+              gpointer       user_data)
+{
+  GtkPopover *popover = GTK_POPOVER (widget);
+  GtkPopoverPrivate *priv = gtk_popover_get_instance_private (popover);
+
+  gtk_progress_tracker_advance_frame (&priv->fade_tracker, gdk_frame_clock_get_frame_time (frame_clock));
+
+  if (gtk_progress_tracker_get_state (&priv->fade_tracker) != GTK_PROGRESS_STATE_AFTER)
+    {
+      double progress = exit_ease (gtk_progress_tracker_get_progress (&priv->fade_tracker, FALSE));
+
+      priv->opacity = priv->fade_from + (priv->fade_to - priv->fade_from) * progress;
+      gtk_widget_queue_draw (widget);
+      return G_SOURCE_CONTINUE;
+    }
+
+  priv->fade_tick_id = 0;
+
+  if (priv->fade_to > 0)
+    {
+      /* Shown again while it was leaving: it is back, fully opaque. */
+      stop_fade (popover);
+      gtk_widget_queue_draw (widget);
+    }
+  else
+    {
+      /* The fade has run out: hide for real (the opacity is put back before, so the next show starts opaque). */
+      stop_fade (popover);
+      priv->closing = TRUE;
+      gtk_widget_set_visible (widget, FALSE);
+      priv->closing = FALSE;
+    }
+
+  return G_SOURCE_REMOVE;
+}
+
+static void
+start_fade (GtkPopover *popover,
+            double      to)
+{
+  GtkPopoverPrivate *priv = gtk_popover_get_instance_private (popover);
+
+  priv->fade_from = priv->opacity;
+  priv->fade_to = to;
+  gtk_progress_tracker_start (&priv->fade_tracker, POPOVER_EXIT_DURATION_MS * 1000, 0, 1.0);
+
+  if (priv->fade_tick_id == 0)
+    priv->fade_tick_id = gtk_widget_add_tick_callback (GTK_WIDGET (popover), fade_tick_cb, NULL, NULL);
+}
+
+/* Called by gtk_widget_hide() before it changes anything. A popover that is on screen does not leave at once: it
+ * stays visible and mapped while it fades out, and is hidden for real when the fade ends. Returns TRUE when the hide
+ * is taken over by the fade (nothing else has to happen yet), FALSE when the widget must hide now: animations are
+ * off, the popover is not showing, its surface was already taken away (the compositor dismissed it), or the fade
+ * has just ended. */
+gboolean
+_gtk_popover_defer_hide (GtkPopover *popover)
+{
+  GtkPopoverPrivate *priv = gtk_popover_get_instance_private (popover);
+  GtkWidget *widget = GTK_WIDGET (popover);
+
+  if (priv->closing)
+    return FALSE;
+
+  if (!gtk_widget_get_mapped (widget) ||
+      priv->surface == NULL || !gdk_surface_get_mapped (priv->surface) ||
+      !gtk_settings_get_enable_animations (gtk_widget_get_settings (widget)))
+    {
+      stop_fade (popover);
+      return FALSE;
+    }
+
+  if (!priv->exiting)
+    {
+      priv->exiting = TRUE;
+      /* It no longer takes input: a second click on the item that closed it must not activate it twice. */
+      gtk_widget_set_can_target (priv->contents_widget, FALSE);
+      start_fade (popover, 0);
+    }
+  else if (priv->fade_to > 0)
+    {
+      /* Hidden again while it was coming back: it leaves from the opacity it has now. */
+      gtk_widget_set_can_target (priv->contents_widget, FALSE);
+      start_fade (popover, 0);
+    }
+
+  return TRUE;
+}
+
+/* Called by gtk_widget_show() on a popover that is already visible: when it is still leaving, it comes back from the
+ * opacity it has, without a jump (the entrance animation is not played again, the popover never went away). */
+void
+_gtk_popover_resume_show (GtkPopover *popover)
+{
+  GtkPopoverPrivate *priv = gtk_popover_get_instance_private (popover);
+  GtkWidget *widget = GTK_WIDGET (popover);
+
+  if (!priv->exiting || priv->fade_to > 0)
+    return;
+
+  gtk_widget_set_can_target (priv->contents_widget, TRUE);
+  start_fade (popover, 1);
+
+  if (priv->autohide && !gtk_widget_get_focus_child (widget))
+    gtk_widget_child_focus (widget, GTK_DIR_TAB_FORWARD);
+}
+
 static void
 gtk_popover_show (GtkWidget *widget)
 {
@@ -1259,6 +1455,9 @@ gtk_popover_unmap (GtkWidget *widget)
   gtk_widget_remove_surface_transform_changed_callback (parent,
                                                         priv->surface_transform_changed_cb);
   priv->surface_transform_changed_cb = 0;
+
+  /* Unmapped by something else than the end of the fade (the parent went away): no fade is left running. */
+  stop_fade (popover);
 
   GTK_WIDGET_CLASS (gtk_popover_parent_class)->unmap (widget);
   gtk_tooltip_unset_surface (GTK_NATIVE (popover));
@@ -1744,6 +1943,9 @@ gtk_popover_snapshot (GtkWidget   *widget,
   GtkPopover *popover = GTK_POPOVER (widget);
   GtkPopoverPrivate *priv = gtk_popover_get_instance_private (popover);
 
+  if (priv->opacity < 1)
+    gtk_snapshot_push_opacity (snapshot, priv->opacity);
+
   gtk_widget_snapshot_child (widget, priv->contents_widget, snapshot);
 
   if (priv->has_arrow)
@@ -1753,6 +1955,9 @@ gtk_popover_snapshot (GtkWidget   *widget,
 
       gtk_snapshot_append_node (snapshot, priv->arrow_render_node);
     }
+
+  if (priv->opacity < 1)
+    gtk_snapshot_pop (snapshot);
 }
 
 static void
@@ -2342,6 +2547,7 @@ gtk_popover_set_position (GtkPopover      *popover,
 
   priv->position = position;
   priv->final_position = position;
+  update_origin_class (popover);
 
   g_object_notify_by_pspec (G_OBJECT (popover), properties[PROP_POSITION]);
 
