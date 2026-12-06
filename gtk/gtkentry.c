@@ -1447,6 +1447,15 @@ notify_cb (GObject    *object,
   gpointer iface;
   gpointer class;
 
+  /* The entry node carries .read-only as documented, so that a theme can style the whole field */
+  if (g_str_equal (pspec->name, "editable"))
+    {
+      if (gtk_editable_get_editable (GTK_EDITABLE (object)))
+        gtk_widget_remove_css_class (GTK_WIDGET (data), "read-only");
+      else
+        gtk_widget_add_css_class (GTK_WIDGET (data), "read-only");
+    }
+
   /* The editable interface properties are already forwarded by the editable delegate setup */
   iface = g_type_interface_peek (g_type_class_peek (G_OBJECT_TYPE (object)), gtk_editable_get_type ());
   class = g_type_class_peek (GTK_TYPE_ENTRY);
