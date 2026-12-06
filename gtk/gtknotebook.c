@@ -26,6 +26,7 @@
 #include "config.h"
 
 #include "gtknotebook.h"
+#include "gtkslidingindicator.h"
 
 #include "gtkbox.h"
 #include "gtkboxlayout.h"
@@ -275,6 +276,7 @@ struct _GtkNotebook
   GtkWidget                 *header_widget;
   GtkWidget                 *tabs_widget;
   GtkWidget                 *arrow_widget[4];
+  GtkSlidingIndicator        indicator;
 
   GListModel    *pages;
 
@@ -1536,6 +1538,9 @@ gtk_notebook_init (GtkNotebook *notebook)
                                                    (GtkGizmoGrabFocusFunc)gtk_widget_grab_focus_self);
   gtk_widget_set_hexpand (notebook->tabs_widget, TRUE);
   gtk_box_append (GTK_BOX (notebook->header_widget), notebook->tabs_widget);
+  gtk_sliding_indicator_init (&notebook->indicator, notebook->tabs_widget,
+                              gtk_widget_get_css_node (notebook->tabs_widget));
+  gtk_sliding_indicator_set_enabled (&notebook->indicator, TRUE);
 
   notebook->stack_widget = gtk_stack_new ();
   gtk_widget_set_hexpand (notebook->stack_widget, TRUE);
@@ -2022,6 +2027,8 @@ gtk_notebook_dispose (GObject *object)
 {
   GtkNotebook *notebook = GTK_NOTEBOOK (object);
   GList *l = notebook->children;
+
+  gtk_sliding_indicator_finish (&notebook->indicator);
 
   if (notebook->pages)
     g_list_model_items_changed (G_LIST_MODEL (notebook->pages), 0, g_list_length (notebook->children), 0);
@@ -4573,6 +4580,8 @@ gtk_notebook_snapshot_tabs (GtkGizmo    *gizmo,
 
   if (notebook->operation != DRAG_OPERATION_DETACH)
     gtk_widget_snapshot_child (GTK_WIDGET (gizmo), notebook->cur_page->tab_widget, snapshot);
+
+  gtk_sliding_indicator_snapshot (&notebook->indicator, snapshot);
 }
 
 /* Private GtkNotebook Size Allocate Functions:
@@ -5461,6 +5470,7 @@ gtk_notebook_real_switch_page (GtkNotebook     *notebook,
   notebook->cur_page = page;
   gtk_widget_set_state_flags (page->tab_widget, GTK_STATE_FLAG_CHECKED, FALSE);
   gtk_widget_set_visible (notebook->header_widget, notebook->show_tabs);
+  gtk_sliding_indicator_select (&notebook->indicator, page->tab_widget, TRUE);
 
   if (gtk_widget_get_realized (GTK_WIDGET (notebook)))
     gtk_widget_realize_at_context (notebook->cur_page->tab_widget);
@@ -6245,6 +6255,10 @@ gtk_notebook_update_tab_pos (GtkNotebook *notebook)
   int i;
 
   tab_pos = get_effective_tab_pos (notebook);
+
+  /* The indicator slides along a row of tabs: not along a column. */
+  gtk_sliding_indicator_set_enabled (&notebook->indicator,
+                                     tab_pos == GTK_POS_TOP || tab_pos == GTK_POS_BOTTOM);
 
   for (i = 0; i < G_N_ELEMENTS (tab_pos_names); i++)
     {

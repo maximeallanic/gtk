@@ -137,6 +137,7 @@ gtk_private_sources = files([
   'gtkpopovercontent.c',
   'gtkprivate.c',
   'gtkprogresstracker.c',
+  'gtkslidingindicator.c',
   'gtkrbtree.c',
   'gtkquery.c',
   'gtkscaler.c',

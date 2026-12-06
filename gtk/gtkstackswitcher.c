@@ -28,6 +28,7 @@
 #include "gtkorientable.h"
 #include "gtkprivate.h"
 #include "gtkselectionmodel.h"
+#include "gtkslidingindicator.h"
 #include "gtktogglebutton.h"
 #include "gtktypebuiltins.h"
 #include "gtkwidgetprivate.h"
@@ -83,6 +84,7 @@ struct _GtkStackSwitcher
   GtkStack *stack;
   GtkSelectionModel *pages;
   GHashTable *buttons;
+  GtkSlidingIndicator indicator;
 };
 
 struct _GtkStackSwitcherClass
@@ -109,6 +111,10 @@ gtk_stack_switcher_init (GtkStackSwitcher *switcher)
   switcher->buttons = g_hash_table_new_full (g_direct_hash, g_direct_equal, g_object_unref, NULL);
 
   gtk_widget_add_css_class (GTK_WIDGET (switcher), "linked");
+
+  gtk_sliding_indicator_init (&switcher->indicator, GTK_WIDGET (switcher),
+                              gtk_widget_get_css_node (GTK_WIDGET (switcher)));
+  gtk_sliding_indicator_set_enabled (&switcher->indicator, TRUE);
 }
 
 static void
@@ -292,6 +298,8 @@ add_child (guint             position,
   g_object_set_data (G_OBJECT (button), "child-index", GUINT_TO_POINTER (position));
   selected = gtk_selection_model_is_selected (self->pages, position);
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (button), selected);
+  if (selected)
+    gtk_sliding_indicator_select (&self->indicator, button, FALSE);
 
   gtk_accessible_update_state (GTK_ACCESSIBLE (button),
                                GTK_ACCESSIBLE_STATE_SELECTED, selected,
@@ -365,6 +373,8 @@ selection_changed_cb (GtkSelectionModel *model,
         {
           selected = gtk_selection_model_is_selected (switcher->pages, i);
           gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (button), selected);
+          if (selected)
+            gtk_sliding_indicator_select (&switcher->indicator, button, TRUE);
 
           gtk_accessible_update_state (GTK_ACCESSIBLE (button),
                                        GTK_ACCESSIBLE_STATE_SELECTED, selected,
@@ -497,6 +507,8 @@ gtk_stack_switcher_set_property (GObject      *object,
           {
             gtk_orientable_set_orientation (GTK_ORIENTABLE (box_layout), orientation);
             gtk_widget_update_orientation (GTK_WIDGET (switcher), orientation);
+            /* The indicator slides along a row of tabs, not along a column. */
+            gtk_sliding_indicator_set_enabled (&switcher->indicator, orientation == GTK_ORIENTATION_HORIZONTAL);
             g_object_notify_by_pspec (object, pspec);
           }
       }
@@ -517,6 +529,7 @@ gtk_stack_switcher_dispose (GObject *object)
 {
   GtkStackSwitcher *switcher = GTK_STACK_SWITCHER (object);
 
+  gtk_sliding_indicator_finish (&switcher->indicator);
   unset_stack (switcher);
 
   G_OBJECT_CLASS (gtk_stack_switcher_parent_class)->dispose (object);
@@ -533,6 +546,17 @@ gtk_stack_switcher_finalize (GObject *object)
 }
 
 static void
+gtk_stack_switcher_snapshot (GtkWidget   *widget,
+                             GtkSnapshot *snapshot)
+{
+  GtkStackSwitcher *switcher = GTK_STACK_SWITCHER (widget);
+
+  GTK_WIDGET_CLASS (gtk_stack_switcher_parent_class)->snapshot (widget, snapshot);
+
+  gtk_sliding_indicator_snapshot (&switcher->indicator, snapshot);
+}
+
+static void
 gtk_stack_switcher_class_init (GtkStackSwitcherClass *class)
 {
   GObjectClass *object_class = G_OBJECT_CLASS (class);
@@ -542,6 +566,8 @@ gtk_stack_switcher_class_init (GtkStackSwitcherClass *class)
   object_class->set_property = gtk_stack_switcher_set_property;
   object_class->dispose = gtk_stack_switcher_dispose;
   object_class->finalize = gtk_stack_switcher_finalize;
+
+  widget_class->snapshot = gtk_stack_switcher_snapshot;
 
   /**
    * GtkStackSwitcher:stack:
